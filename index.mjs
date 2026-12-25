@@ -73,11 +73,15 @@ async function buyTypes(cookie, spaceId) {
   return list.length ? list : ["BY_CREDIT"]
 }
 
-async function tokens(cookie, spaceId, type = "BY_CREDIT") {
+async function tokens(cookie, spaceId, type = "BY_CREDIT", ms = TIMEOUT) {
+  // Unlike a best-effort read, a failure here must NOT look like "no key":
+  // ensureProvision would then POST a new key even though one may already
+  // exist (a create that timed out, or a transient list failure). Throw on
+  // failure so the caller can tell "query failed" from "genuinely empty".
   const j = await web(
     `/api/v1/user-tokens/${encodeURIComponent(spaceId)}?tokenType=${encodeURIComponent(type)}&pageNum=1&pageSize=100`,
-    { cookie },
-  ).catch(() => null)
+    { cookie, signal: AbortSignal.timeout(ms) },
+  )
   return Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.list) ? j.list : Array.isArray(j) ? j : []
 }
 
@@ -236,42 +240,141 @@ function relayKey(auth) {
   return String(authMeta(auth).apiKey || auth?.key || "").trim()
 }
 
-async function ensureProvisionOnce(session, meta, user) {
+const PROVISION_RECONCILE_DELAYS_MS = [800, 1600, 3200]
+const PROVISION_READ_MS = 8000
+
+async function provisionTarget(session) {
   const spaceList = await spaces(session)
   const spaceId = spaceList[0]?.projectId || spaceList[0]?.id || spaceList[0]?.spaceId
-  if (!spaceId) return ""
+  if (!spaceId) return null
   const types = await buyTypes(session, spaceId)
   const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
-  const list = await tokens(session, spaceId, type)
+  return { spaceId, tokenType: type }
+}
+
+function savedProvisionTarget(meta) {
+  const t = meta?.provisionTarget
+  const spaceId = String(t?.spaceId ?? "").trim()
+  const tokenType = String(t?.tokenType ?? "").trim()
+  return spaceId && tokenType ? { spaceId, tokenType } : null
+}
+
+function markProvisionReconcile(meta, target) {
+  // Keep the exact project/type used by the POST. Re-resolving them on a
+  // later refresh could pick another project or fall back to BY_CREDIT when
+  // enabled-buy-types fails, and then never see the key that was created.
+  meta.provisionState = "reconcile"
+  meta.provisionTarget = { spaceId: target.spaceId, tokenType: target.tokenType }
+}
+
+function clearProvisionReconcile(meta) {
+  delete meta.provisionState
+  delete meta.provisionTarget
+}
+
+function keyFromTokens(list) {
   // Prefer an existing auto-created credit token, then any usable token.
-  let found =
+  const found =
     list.find((t) => t.tokenValue && /^credit-token/i.test(t.tokenName || "")) ||
     list.find((t) => t.tokenValue && (t.status === 1 || t.status === undefined))
-  if (!found) {
-    const created = await createToken(session, spaceId, `magpie-${user?.userId || user?.id || "account"}`, type)
-    const c = dataOf(created) || {}
-    found = { tokenValue: c.tokenValue || c.secret || c.apiKey || "", tokenId: c.tokenId }
-  }
   return String(found?.tokenValue || found?.secret || "").trim()
+}
+
+async function readProvisionedKey(session, target) {
+  const list = await tokens(session, target.spaceId, target.tokenType, PROVISION_READ_MS)
+  return keyFromTokens(list)
+}
+
+// A create whose result we could not read may still have committed. In that
+// case only GET the same project/tokenType, waiting for the server's key list
+// to catch up. Never POST again while the outcome is unknown.
+async function reconcileProvisionedKey(session, target) {
+  let lastErr
+  for (const delay of PROVISION_RECONCILE_DELAYS_MS) {
+    await new Promise((r) => setTimeout(r, delay))
+    try {
+      const key = await readProvisionedKey(session, target)
+      if (key) return key
+      lastErr = undefined
+    } catch (e) {
+      lastErr = e
+    }
+  }
+  if (lastErr) throw lastErr
+  return ""
+}
+
+function createOutcomeUncertain(e) {
+  const status = Number(e?.status)
+  // 4xx is a definite rejection (except 408/409, which need reconciliation).
+  // Transport failures, malformed 2xx bodies and 5xx may have committed.
+  return !(status >= 400 && status < 500 && status !== 408 && status !== 409)
 }
 
 async function ensureProvision(session, meta, user) {
   if (meta.apiKey) return meta.apiKey
-  // A single network blip here would otherwise be swallowed by the caller's
-  // catch(() => ""), leaving a signed-in account with no API key. Retry once
-  // before giving up.
-  let lastErr
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const key = await ensureProvisionOnce(session, meta, user)
-      if (key) return key
-    } catch (e) {
-      lastErr = e
+
+  // A previous create attempt ended without a readable result. Stay in
+  // read-only reconciliation across refreshes; a later GET may find the key
+  // that is not visible yet, while another POST could create a duplicate.
+  if (meta.provisionState === "reconcile") {
+    let saved = savedProvisionTarget(meta)
+    // Fallback for metadata written by an older version that only stored the
+    // state flag. Persist the resolved target so later refreshes stay fixed.
+    if (!saved) {
+      const resolved = await provisionTarget(session)
+      if (!resolved) return ""
+      saved = resolved
+      meta.provisionTarget = { spaceId: saved.spaceId, tokenType: saved.tokenType }
     }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 800))
+    const found = await readProvisionedKey(session, saved)
+    if (found) clearProvisionReconcile(meta)
+    return found
   }
-  if (lastErr) throw lastErr
-  return ""
+
+  const target = await provisionTarget(session)
+  if (!target) return ""
+
+  // A failed list read is not evidence of "no key". Retry the read only, and
+  // never fall through to create after a query failure.
+  let current
+  try {
+    current = await readProvisionedKey(session, target)
+  } catch {
+    await new Promise((r) => setTimeout(r, 800))
+    current = await readProvisionedKey(session, target)
+  }
+  if (current) return current
+
+  let created
+  try {
+    created = await createToken(session, target.spaceId, `magpie-${user?.userId || user?.id || "account"}`, target.tokenType)
+  } catch (e) {
+    if (!createOutcomeUncertain(e)) throw e
+    markProvisionReconcile(meta, target)
+    try {
+      const found = await reconcileProvisionedKey(session, target)
+      if (found) {
+        clearProvisionReconcile(meta)
+        return found
+      }
+    } catch {}
+    throw e
+  }
+  const c = dataOf(created) || {}
+  const key = String(c.tokenValue || c.secret || c.apiKey || "").trim()
+  if (key) return key
+
+  // A 2xx without a usable token still may have created one server-side.
+  markProvisionReconcile(meta, target)
+  try {
+    const found = await reconcileProvisionedKey(session, target)
+    if (found) {
+      clearProvisionReconcile(meta)
+      return found
+    }
+  } catch {}
+  throw new Error("API Key 创建响应缺少 tokenValue，等待服务端对账")
 }
 
 function parseCookieInput(raw) {
@@ -311,7 +414,8 @@ export async function AntMaasPlugin() {
 
     auth: {
       provider: ID,
-      // Renew 2h before the 20h horizon instead of waiting for a silent 403.
+      // Renew 30 minutes before the 6-hour horizon instead of waiting for a
+      // silent 403.
       refreshLead: REFRESH_LEAD_MS,
       methods: [
         {
@@ -454,22 +558,45 @@ export async function AntMaasPlugin() {
             // The console session is genuinely refused; try this account's own
             // browser profile (one-key browser sign-in leaves one per account).
             if (meta.via === "browser") {
-              try {
-                const { renewWithProfile } = await import("./lib/maas-browser.mjs")
-                const fresh = await renewWithProfile({
-                  cookie: meta.cookie,
-                  accountKey: String(meta.userId || meta.login || ""),
-                })
-                if (fresh) {
-                  await probeCookie(fresh)
-                  return {
-                    ...auth,
-                    access: fresh,
-                    expires: Date.now() + SESSION_MS,
-                    metadata: { ...meta, cookie: fresh, session: fresh },
-                  }
+              // Renewal + verification, kept separate from the outer catch so a
+              // verification transport blip is not mistaken for a refusal.
+              const renewed = await (async () => {
+                let fresh
+                try {
+                  const { renewWithProfile } = await import("./lib/maas-browser.mjs")
+                  fresh = await renewWithProfile({
+                    cookie: meta.cookie,
+                    accountKey: String(meta.userId || meta.login || ""),
+                  })
+                } catch {
+                  return null // browser mechanics failed; fall through to expired
                 }
-              } catch {}
+                if (!fresh) return null
+                // Verify the fresh cookie. Only a vendor refusal (403) means
+                // expired; a timeout / DNS / 5xx while checking is a transport
+                // blip and must be rethrown plain so magpie keeps the renewed
+                // sign-in and retries.
+                try {
+                  await probeCookie(fresh)
+                } catch (ve) {
+                  const vRefused =
+                    ve?.status === 403 || /verifyUserSession|10002|Forbidden/i.test(String(ve?.message ?? ""))
+                  if (!vRefused) throw ve
+                  return null // fresh cookie itself refused -> expired
+                }
+                return fresh
+              })().catch((ve) => {
+                // A verification transport error escapes here; rethrow it plain.
+                throw ve
+              })
+              if (renewed) {
+                return {
+                  ...auth,
+                  access: renewed,
+                  expires: Date.now() + SESSION_MS,
+                  metadata: { ...meta, cookie: renewed, session: renewed },
+                }
+              }
             }
             throw Object.assign(new Error(String(e?.message ?? e)), { signIn: "expired" })
           }
@@ -506,11 +633,16 @@ export async function AntMaasPlugin() {
           )
         })
         const work = (async () => {
-          // quota and the invite summary are independent: fetch together.
-          const [w, ref] = await Promise.all([
-            quota(meta.cookie, meta.tenantId || meta.userId),
+          // quota and the invite summary are independent. The invite summary is
+          // optional (a single extra line), so give it its own short deadline:
+          // a slow/hanging invite endpoint must never discard the quota that
+          // already came back. Only the quota read counts against the budget.
+          const refP = Promise.race([
             referralSummary(meta.cookie).catch(() => null),
+            new Promise((r) => setTimeout(() => r(null), 3000)),
           ])
+          const w = await quota(meta.cookie, meta.tenantId || meta.userId)
+          const ref = await refP
           const out = { user, windows: w }
           // Surface a provisioning failure from sign-in instead of silently
           // showing an empty/partial panel with no explanation.
